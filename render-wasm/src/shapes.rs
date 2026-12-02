@@ -657,13 +657,20 @@ impl Shape {
         self.children.push(id);
     }
 
-    pub fn compute_children_differences(&mut self, children: &[Uuid]) -> (Vec<Uuid>, Vec<Uuid>) {
+    /// Contrast (perf, from ContrastOptimized): an identical ordered list is not a
+    /// structural change (`None`) — resending a parent's children during a geometry
+    /// commit must not touch every sibling. A reorder still returns an update with
+    /// empty membership differences.
+    pub fn compute_children_update(&self, children: &[Uuid]) -> Option<(Vec<Uuid>, Vec<Uuid>)> {
+        if self.children == children {
+            return None;
+        }
         let current_set: HashSet<Uuid> = self.children.iter().copied().collect();
         let new_set: HashSet<Uuid> = children.iter().copied().collect();
 
         let added: Vec<Uuid> = new_set.difference(&current_set).copied().collect();
         let removed: Vec<Uuid> = current_set.difference(&new_set).copied().collect();
-        (added, removed)
+        Some((added, removed))
     }
 
     #[allow(dead_code)]
@@ -1866,6 +1873,32 @@ impl Shape {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unchanged_large_children_list_is_not_a_structural_update() {
+        let mut shape = Shape::new(Uuid::nil());
+        shape.children = (1..=50_000).map(|id| Uuid::from_u64_pair(0, id)).collect();
+        assert!(shape.compute_children_update(&shape.children.clone()).is_none());
+    }
+
+    #[test]
+    fn changed_child_order_is_an_update_without_membership_changes() {
+        let mut shape = Shape::new(Uuid::nil());
+        let a = Uuid::from_u64_pair(0, 1);
+        let b = Uuid::from_u64_pair(0, 2);
+        shape.children = vec![a, b];
+        assert_eq!(shape.compute_children_update(&[b, a]), Some((vec![], vec![])));
+    }
+
+    #[test]
+    fn inserted_and_removed_children_are_reported() {
+        let mut shape = Shape::new(Uuid::nil());
+        let a = Uuid::from_u64_pair(0, 1);
+        let b = Uuid::from_u64_pair(0, 2);
+        shape.children = vec![a];
+        assert_eq!(shape.compute_children_update(&[a, b]), Some((vec![b], vec![])));
+        assert_eq!(shape.compute_children_update(&[]), Some((vec![], vec![a])));
+    }
+
     use super::*;
     use crate::state::ShapesPool;
 

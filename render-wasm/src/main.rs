@@ -552,12 +552,26 @@ pub extern "C" fn add_shape_child(a: u32, b: u32, c: u32, d: u32) -> Result<()> 
 }
 
 fn set_children_set(entries: Vec<Uuid>) -> Result<()> {
+    // Contrast (perf, from ContrastOptimized): an identical list (geometry commits
+    // resend unchanged children lists, the root's included) is not a structural
+    // change — return before `with_current_shape_mut!`, which touches the parent,
+    // and before touching every child. Any real change keeps the 2.18.3 path.
+    let unchanged = with_state!(state, {
+        state
+            .current_shape()
+            .map(|shape| shape.compute_children_update(&entries).is_none())
+            .unwrap_or(false)
+    });
+    if unchanged {
+        return Ok(());
+    }
+
     let mut deleted = Vec::new();
     let mut parent_id = None;
 
     with_current_shape_mut!(state, |shape: &mut Shape| {
         parent_id = Some(shape.id);
-        (_, deleted) = shape.compute_children_differences(&entries);
+        (_, deleted) = shape.compute_children_update(&entries).unwrap_or_default();
         shape.children = entries.clone();
 
         for id in entries {
