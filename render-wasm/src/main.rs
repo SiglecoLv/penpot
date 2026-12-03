@@ -33,6 +33,18 @@ use skia_safe as skia;
 use utils::uuid_from_u32_quartet;
 use uuid::Uuid;
 
+/// CONTRAST: which engine this build is — 1 = optimized (`contrast-perf` cargo
+/// feature, `CONTRAST_WASM_ENGINE=optimized`), 0 = default. Exported by both, so
+/// the frontend and the smoke tests can tell them apart.
+#[no_mangle]
+pub extern "C" fn contrast_engine_optimized() -> u8 {
+    if cfg!(feature = "contrast-perf") {
+        1
+    } else {
+        0
+    }
+}
+
 #[no_mangle]
 #[wasm_error]
 pub extern "C" fn set_browser(browser: u8) -> Result<()> {

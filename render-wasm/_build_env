@@ -51,6 +51,12 @@ export EM_CACHE="/tmp/emsdk_cache";
 
 export CARGO_PARAMS="${@:2}";
 
+# CONTRAST: engine variant. `optimized` builds the `contrast-perf` cargo feature
+# (ports of the ContrastOptimized renderer); anything else = the default engine.
+if [ "${CONTRAST_WASM_ENGINE:-default}" = "optimized" ]; then
+    export CARGO_PARAMS="$CARGO_PARAMS --features contrast-perf";
+fi
+
 if [ "$BUILD_MODE" = "release" ]; then
     export CARGO_PARAMS="--release $CARGO_PARAMS"
     export EMCC_CFLAGS="-O3 -sASSERTIONS=0 $EMCC_CFLAGS"

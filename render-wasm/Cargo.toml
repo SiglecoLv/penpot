@@ -10,6 +10,9 @@ build = "build.rs"
 
 [features]
 default = []
+# CONTRAST: the optimized engine (ports of the ContrastOptimized renderer, D2–D7).
+# Selected at build time: CONTRAST_WASM_ENGINE=optimized (see _build_env).
+contrast-perf = []
 stats = []
 profile = ["profile-macros", "profile-raf"]
 profile-macros = []
