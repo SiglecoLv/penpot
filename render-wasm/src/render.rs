@@ -9,6 +9,9 @@ mod options;
 pub mod pdf;
 pub mod raster;
 mod resources;
+// CONTRAST (contrast-perf, D3b): document-space index of the page's root shapes.
+#[cfg(feature = "contrast-perf")]
+mod root_index;
 mod shadows;
 pub mod shape_renderer;
 mod strokes;
@@ -413,6 +416,13 @@ pub(crate) struct RenderState {
     /// outside `index_coverage` need it before they render.
     #[cfg(feature = "contrast-perf")]
     pub ring_reindex_pending: bool,
+    /// CONTRAST (contrast-perf, D3b): document-space grid of the root shapes, used
+    /// to re-index only the roots near the interest area on a zoom change.
+    #[cfg(feature = "contrast-perf")]
+    root_index: root_index::DocumentRootIndex,
+    /// CONTRAST (contrast-perf, D3b): shapes touched since `root_index` was refreshed.
+    #[cfg(feature = "contrast-perf")]
+    root_index_touched: HashSet<Uuid>,
     /// GPU crops from `Backbuffer` or tile atlas keyed by shape id. Filled on full-frame completion; during
     /// drag, entries for the moved top-level selection are ensured here
     pub backbuffer_crop_cache: HashMap<Uuid, InteractiveDragCrop>,
@@ -654,6 +664,10 @@ impl RenderState {
             index_coverage: None,
             #[cfg(feature = "contrast-perf")]
             ring_reindex_pending: false,
+            #[cfg(feature = "contrast-perf")]
+            root_index: root_index::DocumentRootIndex::default(),
+            #[cfg(feature = "contrast-perf")]
+            root_index_touched: HashSet::default(),
             backbuffer_crop_cache: HashMap::default(),
             tile_atlas_flushed: false,
         })
@@ -4075,6 +4089,12 @@ impl RenderState {
     /// survive so that fast-mode renders during pan still show shadows/blur.
     pub fn rebuild_tile_index(&mut self, tree: ShapesPoolRef) {
         let zoom_changed = self.zoom_changed();
+        // CONTRAST (contrast-perf, D3b): on a zoom change every tile coordinate
+        // changes anyway — re-index only the roots near the interest area.
+        #[cfg(feature = "contrast-perf")]
+        if zoom_changed && self.rebuild_tile_index_near_interest(tree) {
+            return;
+        }
         performance::begin_measure!("rebuild_tile_index");
         let mut nodes = Vec::<Uuid>::with_capacity(64);
         nodes.push(Uuid::nil());
@@ -4132,6 +4152,88 @@ impl RenderState {
         true
     }
 
+    /// CONTRAST (contrast-perf, D3b): the root ancestor (a child of the page root) of
+    /// `id`, if it is still in the tree.
+    #[cfg(feature = "contrast-perf")]
+    fn root_ancestor(tree: ShapesPoolRef, id: Uuid) -> Option<Uuid> {
+        let mut current = id;
+        for _ in 0..4096 {
+            let shape = tree.get(&current)?;
+            match shape.parent_id {
+                Some(parent) if parent == Uuid::nil() => return Some(current),
+                Some(parent) => current = parent,
+                None => return None,
+            }
+        }
+        None
+    }
+
+    /// CONTRAST (contrast-perf, D3b): bring the root index up to date — a full pass
+    /// when invalid, else refresh the root ancestors of the shapes touched since.
+    #[cfg(feature = "contrast-perf")]
+    fn refresh_root_index(&mut self, tree: ShapesPoolRef) {
+        if !self.root_index.is_valid() {
+            self.root_index.reset();
+            self.root_index_touched.clear();
+            if let Some(root) = tree.get(&Uuid::nil()) {
+                for id in root.children_ids_iter(false) {
+                    if let Some(shape) = tree.get(id) {
+                        self.root_index.upsert(*id, &shape.extrect(tree, 1.0));
+                    }
+                }
+            }
+            return;
+        }
+        let touched = std::mem::take(&mut self.root_index_touched);
+        for id in touched {
+            match Self::root_ancestor(tree, id) {
+                Some(root) => {
+                    if root != id {
+                        // no longer a root itself (moved into a board)
+                        self.root_index.remove(&id);
+                    }
+                    if let Some(shape) = tree.get(&root) {
+                        self.root_index.upsert(root, &shape.extrect(tree, 1.0));
+                    }
+                }
+                None => self.root_index.remove(&id),
+            }
+        }
+    }
+
+    /// CONTRAST (contrast-perf, D3b): zoom-change re-index of only the roots near the
+    /// interest area. False (nothing done) when it doesn't apply: active modifiers,
+    /// or an interest area too large for the root index (the full pass runs then).
+    #[cfg(feature = "contrast-perf")]
+    fn rebuild_tile_index_near_interest(&mut self, tree: ShapesPoolRef) -> bool {
+        if tree.has_modifiers() {
+            return false;
+        }
+        self.refresh_root_index(tree);
+        let scale = self.get_scale();
+        let interest = self.tile_viewbox.interest_rect;
+        let start = tiles::get_tile_rect(tiles::Tile(interest.left(), interest.top()), scale);
+        let end = tiles::get_tile_rect(tiles::Tile(interest.right(), interest.bottom()), scale);
+        let doc_area = Rect::new(start.left, start.top, end.right, end.bottom);
+        let Some(candidates) = self.root_index.query(&doc_area) else {
+            return false;
+        };
+        performance::begin_measure!("rebuild_tile_index_near_interest");
+        // the old entries are in the previous zoom's tile coordinates
+        self.tiles.invalidate();
+        for id in candidates {
+            if let Some(shape) = tree.get(&id) {
+                if shape.parent_id == Some(Uuid::nil()) {
+                    let _ = self.update_shape_tiles(shape, tree);
+                }
+            }
+        }
+        self.index_coverage = Some(interest);
+        self.ring_reindex_pending = false;
+        performance::end_measure!("rebuild_tile_index_near_interest");
+        true
+    }
+
     pub fn rebuild_tiles_shallow(&mut self, tree: ShapesPoolRef) {
         performance::begin_measure!("rebuild_tiles_shallow");
 
@@ -4160,6 +4262,8 @@ impl RenderState {
         {
             self.index_coverage = base_id.is_none().then_some(self.tile_viewbox.interest_rect);
             self.ring_reindex_pending = false;
+            self.root_index.invalidate();
+            self.root_index_touched.clear();
         }
 
         let mut all_tiles = HashSet::<tiles::Tile>::new();
@@ -4290,6 +4394,10 @@ impl RenderState {
 
     pub fn mark_touched(&mut self, uuid: Uuid) {
         self.touched_ids.insert(uuid);
+        #[cfg(feature = "contrast-perf")]
+        if self.root_index.is_valid() {
+            self.root_index_touched.insert(uuid);
+        }
     }
 
     #[allow(dead_code)]
