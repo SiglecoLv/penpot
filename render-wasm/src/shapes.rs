@@ -1877,7 +1877,9 @@ mod tests {
     fn unchanged_large_children_list_is_not_a_structural_update() {
         let mut shape = Shape::new(Uuid::nil());
         shape.children = (1..=50_000).map(|id| Uuid::from_u64_pair(0, id)).collect();
-        assert!(shape.compute_children_update(&shape.children.clone()).is_none());
+        assert!(shape
+            .compute_children_update(&shape.children.clone())
+            .is_none());
     }
 
     #[test]
@@ -1886,7 +1888,10 @@ mod tests {
         let a = Uuid::from_u64_pair(0, 1);
         let b = Uuid::from_u64_pair(0, 2);
         shape.children = vec![a, b];
-        assert_eq!(shape.compute_children_update(&[b, a]), Some((vec![], vec![])));
+        assert_eq!(
+            shape.compute_children_update(&[b, a]),
+            Some((vec![], vec![]))
+        );
     }
 
     #[test]
@@ -1895,7 +1900,10 @@ mod tests {
         let a = Uuid::from_u64_pair(0, 1);
         let b = Uuid::from_u64_pair(0, 2);
         shape.children = vec![a];
-        assert_eq!(shape.compute_children_update(&[a, b]), Some((vec![b], vec![])));
+        assert_eq!(
+            shape.compute_children_update(&[a, b]),
+            Some((vec![b], vec![]))
+        );
         assert_eq!(shape.compute_children_update(&[]), Some((vec![], vec![a])));
     }
 

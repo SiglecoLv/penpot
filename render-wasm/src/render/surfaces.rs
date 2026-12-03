@@ -27,6 +27,46 @@ const TILE_DRAWABLE_RECT: IRect = IRect {
 };
 const DOC_ATLAS_MAX_DIM: i32 = 4096;
 
+// CONTRAST (contrast-perf, D7 from ContrastOptimized): memory budgets of the two
+// caches. Without the feature the tile atlas is `max_texture_size²` (up to 1 GiB of
+// GPU memory at 16384²) and the document atlas is capped only by its side.
+#[cfg(feature = "contrast-perf")]
+const BYTES_PER_RGBA_TEXTURE_PIXEL: usize = 4;
+#[cfg(feature = "contrast-perf")]
+const TILE_ATLAS_MEMORY_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+#[cfg(feature = "contrast-perf")]
+const MAX_TILE_INTEREST_MARGIN: i32 = 2;
+/// A 4096 × 4096 RGBA document atlas is 64 MiB before driver overhead; keep it
+/// within 32 MiB and lower its scale instead.
+#[cfg(feature = "contrast-perf")]
+const DOC_ATLAS_MEMORY_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+
+/// CONTRAST (contrast-perf): side of the tile atlas for a `width × height` px
+/// viewport — the visible tiles plus the interest margin, within the 64 MiB
+/// budget, but never fewer slots than the visible tiles and a ring around them
+/// (a Contrast addition: on a 6K/8K screen at DPR 2 the visible tiles exceed the
+/// budget, and visible tiles evicting each other every frame is worse than the
+/// memory).
+#[cfg(feature = "contrast-perf")]
+fn tile_atlas_dimension(width: i32, height: i32, max_texture_size: i32) -> i32 {
+    let tiles = |px: i32| (px.max(1) + TILE_SIZE - 1) / TILE_SIZE;
+    let side_for = |slots: i32| ((slots.max(1) as f32).sqrt().ceil() as i32) * TILE_SIZE;
+    let (columns, rows) = (tiles(width), tiles(height));
+    let desired =
+        side_for((columns + 2 * MAX_TILE_INTEREST_MARGIN) * (rows + 2 * MAX_TILE_INTEREST_MARGIN));
+    let visible = side_for((columns + 2) * (rows + 2));
+    let budget_side = ((TILE_ATLAS_MEMORY_BUDGET_BYTES / BYTES_PER_RGBA_TEXTURE_PIXEL) as f32)
+        .sqrt()
+        .floor() as i32;
+    let budget = (budget_side / TILE_SIZE) * TILE_SIZE;
+
+    desired
+        .min(budget)
+        .max(visible)
+        .min(max_texture_size)
+        .max(TILE_SIZE)
+}
+
 pub fn get_cache_size(viewbox: &Viewbox, interest: i32) -> skia::ISize {
     // First we retrieve the extended area of the viewport that we could render.
     let TileRect(isx, isy, iex, iey) =
@@ -184,7 +224,25 @@ impl DocAtlas {
             .max_texture_size()
             .clamp(TILE_SIZE, DOC_ATLAS_MAX_DIM) as f32;
 
+        #[cfg(not(feature = "contrast-perf"))]
         let required_scale = (cap / doc_w).min(cap / doc_h).clamp(0.01, 1.0);
+
+        // CONTRAST (contrast-perf, D7): also keep the atlas within its memory budget.
+        #[cfg(feature = "contrast-perf")]
+        let required_scale = {
+            let max_pixels = (DOC_ATLAS_MEMORY_BUDGET_BYTES / BYTES_PER_RGBA_TEXTURE_PIXEL) as f32;
+            let doc_pixels = doc_w * doc_h;
+            // A small rounding margin: the dimensions are rounded up below.
+            let budget_scale = if doc_pixels > max_pixels {
+                (max_pixels / doc_pixels).sqrt() * 0.999
+            } else {
+                1.0
+            };
+            (cap / doc_w)
+                .min(cap / doc_h)
+                .min(budget_scale)
+                .clamp(0.01, 1.0)
+        };
 
         // Never upscale the atlas (it would add blur and churn).
         let new_scale = self.scale.min(required_scale).max(0.01);
@@ -459,7 +517,11 @@ impl Surfaces {
         let backbuffer =
             gpu_state.create_surface_with_dimensions("backbuffer".to_string(), width, height)?;
 
+        #[cfg(not(feature = "contrast-perf"))]
         let max_texture_size = gpu_state.max_texture_size();
+        // CONTRAST (contrast-perf, D7): sized for the viewport within the budget.
+        #[cfg(feature = "contrast-perf")]
+        let max_texture_size = tile_atlas_dimension(width, height, gpu_state.max_texture_size());
         let tile_atlas = gpu_state.create_surface_with_dimensions(
             "tile_atlas".to_string(),
             max_texture_size,
@@ -650,6 +712,23 @@ impl Surfaces {
         let gpu_state = get_gpu_state();
 
         self.reset_from_target(gpu_state.create_target_surface(new_width, new_height)?)?;
+
+        // CONTRAST (contrast-perf, D7): the tile atlas is sized for the viewport, so
+        // grow it when the viewport outgrows it (cached tiles are dropped and render
+        // again). It never shrinks.
+        #[cfg(feature = "contrast-perf")]
+        {
+            let side = tile_atlas_dimension(new_width, new_height, gpu_state.max_texture_size());
+            if side > self.tile_atlas.width() {
+                self.tile_atlas = gpu_state.create_surface_with_dimensions(
+                    "tile_atlas".to_string(),
+                    side,
+                    side,
+                )?;
+                self.tile_atlas_image = None;
+                self.tiles = TileTextureCache::new(side, 512);
+            }
+        }
         Ok(())
     }
 
@@ -1554,6 +1633,11 @@ pub struct TileTextureCache {
     textures: Vec<skia::Rect>,
     grid: HashMap<Tile, TileAtlasTextureRef>,
     removed: HashSet<Tile>,
+    // CONTRAST (contrast-perf, D7): LRU bookkeeping for eviction.
+    #[cfg(feature = "contrast-perf")]
+    last_used: HashMap<Tile, u64>,
+    #[cfg(feature = "contrast-perf")]
+    access_clock: u64,
 }
 
 pub struct AtlasDrawBatch {
@@ -1577,6 +1661,10 @@ impl TileTextureCache {
             textures: Vec::with_capacity(capacity),
             grid: HashMap::with_capacity(capacity),
             removed: HashSet::with_capacity(capacity),
+            #[cfg(feature = "contrast-perf")]
+            last_used: HashMap::with_capacity(capacity),
+            #[cfg(feature = "contrast-perf")]
+            access_clock: 0,
         }
     }
 
@@ -1586,7 +1674,42 @@ impl TileTextureCache {
             if let Some(tile_ref) = self.grid.remove(tile) {
                 self.provider.deallocate(tile_ref);
             }
+            #[cfg(feature = "contrast-perf")]
+            self.last_used.remove(tile);
         }
+        // CONTRAST (contrast-perf): the removed tiles are gone now.
+        #[cfg(feature = "contrast-perf")]
+        self.removed.clear();
+    }
+
+    #[cfg(feature = "contrast-perf")]
+    fn touch(&mut self, tile: Tile) {
+        self.access_clock = self.access_clock.wrapping_add(1);
+        self.last_used.insert(tile, self.access_clock);
+    }
+
+    /// CONTRAST (contrast-perf, D7): frees the least recently used tile, a
+    /// non-visible one when there is any. False when the cache is empty.
+    #[cfg(feature = "contrast-perf")]
+    fn evict_lru(&mut self, tile_viewbox: &TileViewbox) -> bool {
+        let age = |tile: &&Tile| self.last_used.get(*tile).copied().unwrap_or_default();
+        let candidate = self
+            .grid
+            .keys()
+            .filter(|tile| !tile_viewbox.is_visible(tile))
+            .min_by_key(age)
+            .or_else(|| self.grid.keys().min_by_key(age))
+            .copied();
+        let Some(tile) = candidate else {
+            return false;
+        };
+        if let Some(tile_ref) = self.grid.remove(&tile) {
+            self.provider.deallocate(tile_ref);
+        }
+        self.removed.remove(&tile);
+        self.last_used.remove(&tile);
+        self.is_updated = true;
+        true
     }
 
     pub fn needs_snapshot(&self) -> bool {
@@ -1597,6 +1720,8 @@ impl TileTextureCache {
         self.is_updated = false;
     }
 
+    // CONTRAST: unused by the contrast-perf engine (LRU eviction instead).
+    #[cfg_attr(feature = "contrast-perf", allow(dead_code))]
     fn gc_non_visible(&mut self, tile_viewbox: &TileViewbox) {
         let marked: Vec<_> = self
             .grid
@@ -1639,6 +1764,8 @@ impl TileTextureCache {
 
         let offset = viewbox.get_offset();
         let mut index = 0;
+        #[cfg(feature = "contrast-perf")]
+        let mut touched = Vec::with_capacity(tile_viewbox.visible_rect.len() as usize);
         for y in tile_viewbox.visible_rect.top()..=tile_viewbox.visible_rect.bottom() {
             for x in tile_viewbox.visible_rect.left()..=tile_viewbox.visible_rect.right() {
                 let tile = Tile(x, y);
@@ -1661,8 +1788,15 @@ impl TileTextureCache {
                     tile_ref.rect.bottom,
                 );
 
+                #[cfg(feature = "contrast-perf")]
+                touched.push(tile);
                 index += 1;
             }
+        }
+        // CONTRAST (contrast-perf): drawn tiles are the most recently used.
+        #[cfg(feature = "contrast-perf")]
+        for tile in touched {
+            self.touch(tile);
         }
     }
 
@@ -1746,9 +1880,25 @@ impl TileTextureCache {
         // fills up until `allocate()` has no slot left.
         let capacity = self.provider.length.min(TEXTURES_CACHE_CAPACITY);
 
+        #[cfg(not(feature = "contrast-perf"))]
         if self.grid.len() >= capacity {
             self.gc();
             self.gc_non_visible(tile_viewbox);
+        }
+
+        // CONTRAST (contrast-perf, D7): with an atlas sized to the viewport the
+        // slots can all hold visible tiles, where `gc_non_visible` frees nothing
+        // and `allocate()` would panic — evict least recently used instead.
+        #[cfg(feature = "contrast-perf")]
+        {
+            if self.grid.len() >= capacity {
+                self.gc();
+            }
+            while self.grid.len() >= capacity {
+                if !self.evict_lru(tile_viewbox) {
+                    break;
+                }
+            }
         }
 
         let Some(tile_ref) = self.provider.allocate() else {
@@ -1756,6 +1906,8 @@ impl TileTextureCache {
         };
 
         self.grid.insert(*tile, tile_ref.clone());
+        #[cfg(feature = "contrast-perf")]
+        self.touch(*tile);
 
         if self.removed.contains(tile) {
             self.removed.remove(tile);
@@ -1768,6 +1920,10 @@ impl TileTextureCache {
     pub fn get(&mut self, tile: Tile) -> Option<&TileAtlasTextureRef> {
         if self.removed.contains(&tile) {
             return None;
+        }
+        #[cfg(feature = "contrast-perf")]
+        if self.grid.contains_key(&tile) {
+            self.touch(tile);
         }
         self.grid.get(&tile)
     }
@@ -1787,5 +1943,75 @@ impl TileTextureCache {
             self.removed.insert(*k);
         }
         self.is_updated = true;
+    }
+}
+
+// CONTRAST (contrast-perf, D7): budgets and LRU eviction of the optimized engine.
+#[cfg(all(test, feature = "contrast-perf"))]
+mod contrast_perf_tests {
+    use super::*;
+
+    fn tile_viewbox(width: f32, height: f32) -> TileViewbox {
+        let mut viewbox = Viewbox::new(width, height);
+        viewbox.set_all(1.0, 0.0, 0.0);
+        TileViewbox::new_with_interest(&viewbox, 1)
+    }
+
+    #[test]
+    fn tile_atlas_fits_the_budget_for_an_ordinary_viewport() {
+        let side = tile_atlas_dimension(1024, 768, 16384);
+        let max_pixels = TILE_ATLAS_MEMORY_BUDGET_BYTES / BYTES_PER_RGBA_TEXTURE_PIXEL;
+        assert_eq!(side % TILE_SIZE, 0);
+        assert!((side as usize) * (side as usize) <= max_pixels);
+        // the viewport (2×2 tiles) with its interest margin: 6×6 slots
+        assert_eq!(side, 3072);
+    }
+
+    #[test]
+    fn tile_atlas_holds_the_visible_tiles_of_a_large_screen() {
+        // 6K at DPR 2: 12×7 visible tiles exceed the 64 MiB budget (8×8 slots)
+        let side = tile_atlas_dimension(6016, 3384, 16384);
+        let slots = (side / TILE_SIZE) * (side / TILE_SIZE);
+        assert!(slots >= 14 * 9, "{slots} slots");
+        // still capped by the GPU
+        assert!(tile_atlas_dimension(6016, 3384, 4096) <= 4096);
+    }
+
+    #[test]
+    fn eviction_prefers_non_visible_tiles_and_never_runs_out_of_slots() {
+        // 2×2 slots, one visible tile
+        let mut cache = TileTextureCache::new(2 * TILE_SIZE, 512);
+        let view = tile_viewbox(100.0, 100.0);
+        let visible = Tile(0, 0);
+        assert!(view.is_visible(&visible));
+        cache.add(&view, &visible);
+        for i in 1..4 {
+            cache.add(&view, &Tile(10 + i, 10));
+        }
+        // the visible tile was used last
+        cache.get(visible);
+        // the cache is full: a new tile evicts the least recently used non-visible one
+        cache.add(&view, &Tile(20, 20));
+        assert!(cache.has(visible));
+        assert!(!cache.has(Tile(11, 10)));
+        assert!(cache.has(Tile(20, 20)));
+        // filling it with more tiles than slots never panics
+        for i in 0..20 {
+            cache.add(&view, &Tile(30 + i, 0));
+        }
+        assert!(cache.has(Tile(49, 0)));
+    }
+
+    #[test]
+    fn removed_tiles_are_freed_before_eviction() {
+        let mut cache = TileTextureCache::new(2 * TILE_SIZE, 512);
+        let view = tile_viewbox(100.0, 100.0);
+        for i in 0..4 {
+            cache.add(&view, &Tile(i, 5));
+        }
+        cache.remove(Tile(2, 5));
+        cache.add(&view, &Tile(9, 9));
+        assert!(cache.has(Tile(0, 5)) && cache.has(Tile(1, 5)) && cache.has(Tile(3, 5)));
+        assert!(!cache.has(Tile(2, 5)));
     }
 }
