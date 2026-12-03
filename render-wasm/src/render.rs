@@ -405,6 +405,14 @@ pub(crate) struct RenderState {
     /// (e.g. adding a rect) so the workspace stays visible while only affected
     /// tiles are re-rendered asynchronously.
     pub preserve_target_during_render: bool,
+    /// CONTRAST (contrast-perf, D6 from ContrastOptimized): the interest area the
+    /// tile index was last built for (the index only holds tiles inside it).
+    #[cfg(feature = "contrast-perf")]
+    pub index_coverage: Option<tiles::TileRect>,
+    /// CONTRAST (contrast-perf, D6): a pan skipped the index rebuild; tiles
+    /// outside `index_coverage` need it before they render.
+    #[cfg(feature = "contrast-perf")]
+    pub ring_reindex_pending: bool,
     /// GPU crops from `Backbuffer` or tile atlas keyed by shape id. Filled on full-frame completion; during
     /// drag, entries for the moved top-level selection are ensured here
     pub backbuffer_crop_cache: HashMap<Uuid, InteractiveDragCrop>,
@@ -594,6 +602,10 @@ impl RenderState {
             current_tile_had_shapes: false,
             interactive_target_seeded: false,
             preserve_target_during_render: false,
+            #[cfg(feature = "contrast-perf")]
+            index_coverage: None,
+            #[cfg(feature = "contrast-perf")]
+            ring_reindex_pending: false,
             backbuffer_crop_cache: HashMap::default(),
             tile_atlas_flushed: false,
         })
@@ -3729,6 +3741,16 @@ impl RenderState {
             // If we finish processing every node rendering is complete
             // let's check if there are more pending nodes
             if let Some(next_tile) = self.pending_tiles.pop() {
+                // CONTRAST (contrast-perf, D6): the pan skipped the index rebuild;
+                // do it before the first tile the index doesn't cover renders.
+                #[cfg(feature = "contrast-perf")]
+                if self.ring_reindex_pending
+                    && !self
+                        .index_coverage
+                        .is_some_and(|coverage| coverage.contains(&next_tile))
+                {
+                    self.rebuild_tile_index(tree);
+                }
                 self.update_render_context(next_tile);
                 // Reset for the new tile. We'll flip it to true if the
                 // tile has shapes, so a later "is_empty=true" reflects
@@ -4003,7 +4025,42 @@ impl RenderState {
                 }
             }
         }
+        #[cfg(feature = "contrast-perf")]
+        {
+            self.index_coverage = Some(self.tile_viewbox.interest_rect);
+            self.ring_reindex_pending = false;
+        }
         performance::end_measure!("rebuild_tile_index");
+    }
+
+    /// CONTRAST (contrast-perf, D6 from ContrastOptimized): at the end of a pan at
+    /// the same zoom, skip the O(root shapes) tile-index rebuild when the index
+    /// already covers the visible tiles and nothing changed under it (no touched
+    /// shapes, no modifiers). Tiles of the new interest ring the index doesn't
+    /// cover are re-indexed lazily, right before the first of them renders (see
+    /// `render_shape_tree_partial`), so the visible frame doesn't wait for it.
+    /// True when the rebuild was skipped.
+    #[cfg(feature = "contrast-perf")]
+    pub fn try_skip_pan_reindex(&mut self, has_modifiers: bool) -> bool {
+        let Some(coverage) = self.index_coverage else {
+            return false;
+        };
+        if has_modifiers || !self.touched_ids.is_empty() {
+            return false;
+        }
+        let covers = |outer: &tiles::TileRect, inner: &tiles::TileRect| {
+            inner.left() >= outer.left()
+                && inner.top() >= outer.top()
+                && inner.right() <= outer.right()
+                && inner.bottom() <= outer.bottom()
+        };
+        if !covers(&coverage, &self.tile_viewbox.visible_rect) {
+            return false;
+        }
+        if !covers(&coverage, &self.tile_viewbox.interest_rect) {
+            self.ring_reindex_pending = true;
+        }
+        true
     }
 
     pub fn rebuild_tiles_shallow(&mut self, tree: ShapesPoolRef) {
@@ -4027,6 +4084,14 @@ impl RenderState {
         performance::begin_measure!("rebuild_tiles");
 
         self.tiles.invalidate();
+        // CONTRAST (contrast-perf, D6): the whole tree is re-indexed for the current
+        // interest area; a subtree-only rebuild leaves the index partial — the next
+        // pan must not skip its rebuild.
+        #[cfg(feature = "contrast-perf")]
+        {
+            self.index_coverage = base_id.is_none().then_some(self.tile_viewbox.interest_rect);
+            self.ring_reindex_pending = false;
+        }
 
         let mut all_tiles = HashSet::<tiles::Tile>::new();
         let mut nodes = {

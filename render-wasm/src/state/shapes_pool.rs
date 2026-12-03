@@ -239,6 +239,12 @@ impl ShapesPoolImpl {
         self.modified_shape_cache.clear()
     }
 
+    /// CONTRAST (contrast-perf, D6): any transform modifier active.
+    #[cfg(feature = "contrast-perf")]
+    pub fn has_modifiers(&self) -> bool {
+        !self.modifiers.is_empty()
+    }
+
     pub fn set_modifiers(&mut self, modifiers: HashMap<Uuid, skia::Matrix>) {
         let mut ids = Vec::<Uuid>::new();
         let mut modifiers_with_idx = HashMap::with_capacity(modifiers.len());

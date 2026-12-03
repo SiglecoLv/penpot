@@ -386,7 +386,15 @@ pub extern "C" fn set_view_end() -> Result<()> {
             // tile index (which tiles are in the interest area) but
             // keep cached tile textures so the render can blit them
             // instead of re-drawing every visible tile from scratch.
-            render_state.rebuild_tile_index(&state.shapes);
+            // CONTRAST (contrast-perf, D6): skip the rebuild when the index
+            // already covers the visible tiles (`try_skip_pan_reindex`).
+            #[cfg(feature = "contrast-perf")]
+            let skipped = render_state.try_skip_pan_reindex(state.shapes.has_modifiers());
+            #[cfg(not(feature = "contrast-perf"))]
+            let skipped = false;
+            if !skipped {
+                render_state.rebuild_tile_index(&state.shapes);
+            }
         }
         // Avoid `reset_canvas` on the post-gesture render (pan at stable zoom).
         if !render_state.options.is_profile_rebuild_tiles() {
@@ -563,6 +571,18 @@ pub extern "C" fn add_shape_child(a: u32, b: u32, c: u32, d: u32) -> Result<()> 
     Ok(())
 }
 
+/// CONTRAST (contrast-perf, D2): true when `new` is `old` with `removed` taken
+/// out and `added` put in, the remaining children keeping their relative order.
+#[cfg(feature = "contrast-perf")]
+fn membership_only_change(old: &[Uuid], new: &[Uuid], added: &[Uuid], removed: &[Uuid]) -> bool {
+    use std::collections::HashSet;
+    let added: HashSet<&Uuid> = added.iter().collect();
+    let removed: HashSet<&Uuid> = removed.iter().collect();
+    old.iter()
+        .filter(|id| !removed.contains(id))
+        .eq(new.iter().filter(|id| !added.contains(id)))
+}
+
 fn set_children_set(entries: Vec<Uuid>) -> Result<()> {
     // Contrast (perf, from ContrastOptimized): an identical list (geometry commits
     // resend unchanged children lists, the root's included) is not a structural
@@ -583,10 +603,31 @@ fn set_children_set(entries: Vec<Uuid>) -> Result<()> {
 
     with_current_shape_mut!(state, |shape: &mut Shape| {
         parent_id = Some(shape.id);
-        (_, deleted) = shape.compute_children_update(&entries).unwrap_or_default();
+        #[cfg(not(feature = "contrast-perf"))]
+        let to_touch = {
+            (_, deleted) = shape.compute_children_update(&entries).unwrap_or_default();
+            entries.clone()
+        };
+        // CONTRAST (contrast-perf, D2 from ContrastOptimized): when children are
+        // only inserted / removed and the others keep their relative order, touch
+        // just the inserted ones (the removed are touched below). Touching every
+        // child re-indexed all of them and evicted every cached tile they cover —
+        // for a page-root insert that is a full re-raster of the view. A reorder
+        // changes the z-order of all of them and keeps the 2.18.3 path.
+        #[cfg(feature = "contrast-perf")]
+        let to_touch = {
+            let (added, removed) = shape.compute_children_update(&entries).unwrap_or_default();
+            let order_kept = membership_only_change(&shape.children, &entries, &added, &removed);
+            deleted = removed;
+            if order_kept {
+                added
+            } else {
+                entries.clone()
+            }
+        };
         shape.children = entries.clone();
 
-        for id in entries {
+        for id in to_touch {
             state.touch_shape(id);
             if let Some(children_shape) = state.shapes.get_mut(&id) {
                 children_shape.set_deleted(false);
@@ -1102,4 +1143,51 @@ pub fn main() {
     // Right now with the target `wasm32-unknown-emscripten` it is not possible
     // to compile a rust project without a main and generate the necessary glue
     // code. So the only option is to compile it with an empty main.
+}
+
+// CONTRAST (contrast-perf, D2)
+#[cfg(all(test, feature = "contrast-perf"))]
+mod contrast_perf_tests {
+    use super::*;
+
+    fn id(n: u64) -> Uuid {
+        Uuid::from_u64_pair(0, n)
+    }
+
+    #[test]
+    fn insert_and_remove_keep_the_order() {
+        let old = [id(1), id(2), id(3)];
+        // insert in the middle, remove the last
+        assert!(membership_only_change(
+            &old,
+            &[id(1), id(9), id(2)],
+            &[id(9)],
+            &[id(3)]
+        ));
+        // append
+        assert!(membership_only_change(
+            &old,
+            &[id(1), id(2), id(3), id(9)],
+            &[id(9)],
+            &[]
+        ));
+    }
+
+    #[test]
+    fn a_reorder_is_not_a_membership_change() {
+        let old = [id(1), id(2), id(3)];
+        assert!(!membership_only_change(
+            &old,
+            &[id(2), id(1), id(3)],
+            &[],
+            &[]
+        ));
+        // an insert together with a reorder of the others
+        assert!(!membership_only_change(
+            &old,
+            &[id(3), id(9), id(1), id(2)],
+            &[id(9)],
+            &[]
+        ));
+    }
 }
