@@ -478,6 +478,54 @@ fn drag_crop_snapshot_window_px(
     (ox, oy, win_w, win_h)
 }
 
+/// CONTRAST (contrast-perf, D3): the root shapes among a tile's `ids`, in paint
+/// order (`positions`: root id → index in the root's children).
+#[cfg(feature = "contrast-perf")]
+fn roots_in_paint_order(positions: &HashMap<Uuid, usize>, ids: &HashSet<Uuid>) -> Vec<Uuid> {
+    let mut in_tile: Vec<(usize, Uuid)> = ids
+        .iter()
+        .filter_map(|id| positions.get(id).map(|position| (*position, *id)))
+        .collect();
+    in_tile.sort_unstable_by_key(|(position, _)| *position);
+    in_tile.into_iter().map(|(_, id)| id).collect()
+}
+
+#[cfg(all(test, feature = "contrast-perf"))]
+mod contrast_perf_tests {
+    use super::*;
+
+    #[test]
+    fn tile_roots_come_in_the_same_order_as_the_full_scan() {
+        // deterministic pseudo-random: 2000 roots, tiles holding random subsets
+        // plus non-root (nested) ids
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let roots: Vec<Uuid> = (0..2000).map(|i| Uuid::from_u64_pair(1, i)).collect();
+        let positions: HashMap<Uuid, usize> =
+            roots.iter().enumerate().map(|(p, id)| (*id, p)).collect();
+        for _ in 0..200 {
+            let mut ids = HashSet::new();
+            for _ in 0..(next() % 60) {
+                ids.insert(roots[(next() % 2000) as usize]);
+            }
+            for _ in 0..(next() % 5) {
+                ids.insert(Uuid::from_u64_pair(2, next()));
+            }
+            let scan: Vec<Uuid> = roots
+                .iter()
+                .filter(|id| ids.contains(id))
+                .copied()
+                .collect();
+            assert_eq!(roots_in_paint_order(&positions, &ids), scan);
+        }
+    }
+}
+
 impl RenderState {
     /// Decide whether a top-level node can be served from `backbuffer_crop_cache` during an
     /// interactive transform (drag/resize/rotate).
@@ -3678,6 +3726,10 @@ impl RenderState {
                 root.children_ids(false)
             }
         };
+        // CONTRAST (contrast-perf, D3 from ContrastOptimized, simplified): root id →
+        // paint position, built once per call on the first tile that needs it.
+        #[cfg(feature = "contrast-perf")]
+        let mut root_positions: Option<HashMap<Uuid, usize>> = None;
 
         while !should_stop {
             if let Some(current_tile) = self.current_tile {
@@ -3793,6 +3845,23 @@ impl RenderState {
                 if self.options.is_interactive_transform() || tile_has_bg_blur {
                     valid_ids.extend(root_ids.iter().copied());
                 } else {
+                    // CONTRAST (contrast-perf, D3): take the tile's own shapes (few) in
+                    // paint order instead of scanning every root shape per tile
+                    // (O(roots × tiles)) — the same sequence as the scan below. The
+                    // fork keeps a ranked per-tile grid for this; a position map built
+                    // once per call needs no invalidation on structural changes.
+                    #[cfg(feature = "contrast-perf")]
+                    {
+                        let positions = root_positions.get_or_insert_with(|| {
+                            root_ids
+                                .iter()
+                                .enumerate()
+                                .map(|(position, id)| (*id, position))
+                                .collect()
+                        });
+                        valid_ids.extend(roots_in_paint_order(positions, ids));
+                    }
+                    #[cfg(not(feature = "contrast-perf"))]
                     for root_id in root_ids.iter() {
                         if ids.contains(root_id) {
                             valid_ids.push(*root_id);
